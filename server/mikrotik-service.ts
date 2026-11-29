@@ -1785,7 +1785,7 @@ class MikroTikService {
           );
         });
 
-        for (const conn of matching.slice(0, 60)) {
+        for (const conn of matching.slice(0, 400)) {
           const connId = conn['.id'] || conn.id;
           if (connId) {
             await this.makeRouterOsRequest(`/ip/firewall/connection/${connId}`, {
@@ -2437,7 +2437,8 @@ class MikroTikService {
    * Enforces per-device time slots on the router itself. Runs every 15 s and right after a save.
    *  - block_all : device is put in the `ha_blocked_users` list (tagged "HA Schedule") while the window is open
    *  - throttle  : a `HA-Throttle-<ip>` simple queue is created/updated while the window is open
-   * Entries created here are removed again when the window closes; manual blocks are never touched.
+   *  - block_games / block_websites : temporary "Sched Shield" firewall rules (see enforceScheduledShield)
+ * Entries created here are removed again when the window closes; manual blocks are never touched.
    */
   public async enforceSchedules(force = false): Promise<void> {
     if (this.isEnforcingSchedules && !force) return;
@@ -2448,9 +2449,10 @@ class MikroTikService {
       const cur = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
       const day = this.getDayOfWeek(now);
 
-      const [addr, qs] = await Promise.all([
+      const [addr, qs, fw] = await Promise.all([
         this.makeRouterOsRequest('/ip/firewall/address-list', { timeoutMs: 3500 }),
         this.makeRouterOsRequest('/queue/simple', { timeoutMs: 3500 }),
+        this.makeRouterOsRequest('/ip/firewall/filter', { timeoutMs: 3500 }).catch(() => null),
       ]);
       if (!Array.isArray(addr) || !Array.isArray(qs)) return;
 
@@ -2485,6 +2487,15 @@ class MikroTikService {
               console.log(`[MikroTik Schedule] Window closed, unblocking ${ip}`);
               await this.deleteRouterItem('/ip/firewall/address-list', id);
             }
+          }
+        }
+
+        // --- block_games / block_websites ---
+        if (Array.isArray(fw)) {
+          try {
+            await this.enforceScheduledShield(ip, st, active, fw);
+          } catch (e: any) {
+            console.warn(`[MikroTik Schedule] Shield enforcement failed for ${ip}:`, errMsg(e));
           }
         }
 
@@ -2531,8 +2542,8 @@ class MikroTikService {
    */
   private async applyShield(
     ip: string,
-    prefix: 'Game Shield' | 'Web Shield',
-    legacyPrefix: 'HA Game' | 'HA Web',
+    prefix: 'Game Shield' | 'Web Shield' | 'Sched Shield',
+    legacyPrefix: 'HA Game' | 'HA Web' | null,
     entries: Array<{ list: string; address: string; comment: string }>,
     rules: Array<{ body: Record<string, any>; optional?: boolean }>
   ): Promise<string[]> {
@@ -2541,7 +2552,7 @@ class MikroTikService {
       const existing = await this.makeRouterOsRequest('/ip/firewall/filter', { timeoutMs: 3500 });
       const old = (Array.isArray(existing) ? existing : []).filter((r: any) => {
         const c = String(r.comment || '');
-        return c.includes(`${prefix} [${ip}]`) || c.includes(`${legacyPrefix} [${ip}]`);
+        return c.includes(`${prefix} [${ip}]`) || (legacyPrefix !== null && c.includes(`${legacyPrefix} [${ip}]`));
       });
       for (const r of old) {
         const id = idOf(r);
@@ -2571,6 +2582,81 @@ class MikroTikService {
     return failures;
   }
 
+  /** Per-domain rules: FQDN address-list entry + wildcard TLS-SNI match (covers sub-domains / CDNs). */
+  private domainRules(
+    base: Record<string, any>,
+    prefix: string,
+    ip: string,
+    label: string,
+    listName: string,
+    domains: string[],
+    entries: Array<{ list: string; address: string; comment: string }>,
+    rules: Array<{ body: Record<string, any>; optional?: boolean }>
+  ) {
+    for (const domain of domains) {
+      entries.push({ list: listName, address: domain, comment: `${prefix}: ${label} (${domain})` });
+    }
+    rules.push({ body: { ...base, 'dst-address-list': listName, comment: `${prefix} [${ip}]: Block ${label} IP List` } });
+    for (const domain of domains) {
+      rules.push({
+        optional: true,
+        body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': `*${domain}`, comment: `${prefix} [${ip}]: Block ${label} (*${domain})` },
+      });
+    }
+  }
+
+  /** Bypass-closing rules shared by every shield: QUIC (HTTP/3) and DNS-over-TLS. */
+  private bypassRules(base: Record<string, any>, prefix: string, ip: string) {
+    return [
+      { body: { ...base, protocol: 'udp', 'dst-port': '443', comment: `${prefix} [${ip}]: Block QUIC Bypass` } },
+      { body: { ...base, protocol: 'tcp', 'dst-port': '853', comment: `${prefix} [${ip}]: Block DoT Bypass TCP` } },
+      { body: { ...base, protocol: 'udp', 'dst-port': '853', comment: `${prefix} [${ip}]: Block DoT Bypass UDP` } },
+    ];
+  }
+
+  private buildGameShield(ip: string, gameIds: string[], prefix: 'Game Shield' | 'Sched Shield') {
+    const entries: Array<{ list: string; address: string; comment: string }> = [];
+    const rules: Array<{ body: Record<string, any>; optional?: boolean }> = [];
+    const base = { chain: 'forward', action: 'drop', 'src-address': ip, disabled: false };
+    for (const gId of gameIds) {
+      const game = POPULAR_GAMES.find((g) => g.id === gId);
+      if (!game) continue;
+      this.domainRules(base, prefix, ip, game.name, `ha_game_${game.id}`, game.domains || [], entries, rules);
+      if (game.id === 'roblox') {
+        rules.push({ body: { ...base, protocol: 'udp', 'dst-port': '49152-65535', comment: `${prefix} [${ip}]: Block Roblox UDP Ports` } });
+      } else if (game.id === 'minecraft') {
+        rules.push({ body: { ...base, protocol: 'tcp', 'dst-port': '25565', comment: `${prefix} [${ip}]: Block Minecraft Java 25565` } });
+        rules.push({ body: { ...base, protocol: 'udp', 'dst-port': '19132', comment: `${prefix} [${ip}]: Block Minecraft Bedrock 19132` } });
+      }
+    }
+    if (rules.length > 0) rules.push(...this.bypassRules(base, prefix, ip));
+    return { entries, rules };
+  }
+
+  private buildWebShield(ip: string, websiteIds: string[], customDomains: string[], prefix: 'Web Shield' | 'Sched Shield') {
+    const entries: Array<{ list: string; address: string; comment: string }> = [];
+    const rules: Array<{ body: Record<string, any>; optional?: boolean }> = [];
+    const base = { chain: 'forward', action: 'drop', 'src-address': ip, disabled: false };
+    for (const wId of websiteIds) {
+      const site = POPULAR_WEBSITES.find((s) => s.id === wId);
+      if (!site) continue;
+      this.domainRules(base, prefix, ip, site.name, `ha_web_${site.id}`, site.domains || [], entries, rules);
+    }
+    if (customDomains.length > 0) {
+      const customListName = `ha_web_custom_${ip.replace(/\./g, '_')}`;
+      for (const clean of customDomains) {
+        entries.push({ list: customListName, address: clean, comment: `${prefix}: Custom (${clean})` });
+        rules.push({
+          optional: true,
+          body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': `*${clean}`, comment: `${prefix} [${ip}]: Custom (*${clean})` },
+        });
+      }
+      rules.push({ body: { ...base, 'dst-address-list': customListName, comment: `${prefix} [${ip}]: Custom Domains List` } });
+    }
+    if (rules.length > 0) rules.push(...this.bypassRules(base, prefix, ip));
+    return { entries, rules };
+  }
+
   // --- Popular Games Blocking ---
   public async setClientBlockedGames(ipOrMac: string, gameIds: string[]) {
     const client = this.ensureClientExists(ipOrMac);
@@ -2579,41 +2665,7 @@ class MikroTikService {
     gameIds = Array.isArray(gameIds) ? gameIds : [];
 
     if (this.config.host) {
-      const entries: Array<{ list: string; address: string; comment: string }> = [];
-      const rules: Array<{ body: Record<string, any>; optional?: boolean }> = [];
-      const base = { chain: 'forward', action: 'drop', 'src-address': ip, disabled: false };
-
-      for (const gId of gameIds) {
-        const game = POPULAR_GAMES.find((g) => g.id === gId);
-        if (!game) continue;
-        const listName = `ha_game_${game.id}`;
-        for (const domain of (game.domains || []).slice(0, 3)) {
-          entries.push({ list: listName, address: domain, comment: `Game Shield: ${game.name} (${domain})` });
-        }
-        rules.push({
-          body: { ...base, 'dst-address-list': listName, comment: `Game Shield [${ip}]: Block ${game.name} IP List` },
-        });
-        for (const domain of (game.domains || []).slice(0, 2)) {
-          rules.push({
-            optional: true,
-            body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': `*.${domain}`, comment: `Game Shield [${ip}]: Block ${game.name} (*.${domain})` },
-          });
-          rules.push({
-            optional: true,
-            body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': domain, comment: `Game Shield [${ip}]: Block ${game.name} (${domain})` },
-          });
-        }
-        if (game.id === 'roblox') {
-          rules.push({ body: { ...base, protocol: 'udp', 'dst-port': '49152-65535', comment: `Game Shield [${ip}]: Block Roblox UDP Ports` } });
-        } else if (game.id === 'minecraft') {
-          rules.push({ body: { ...base, protocol: 'tcp', 'dst-port': '25565', comment: `Game Shield [${ip}]: Block Minecraft Java 25565` } });
-          rules.push({ body: { ...base, protocol: 'udp', 'dst-port': '19132', comment: `Game Shield [${ip}]: Block Minecraft Bedrock 19132` } });
-        }
-      }
-      if (rules.length > 0) {
-        rules.push({ body: { ...base, protocol: 'udp', 'dst-port': '443', comment: `Game Shield [${ip}]: Block QUIC Bypass` } });
-      }
-
+      const { entries, rules } = this.buildGameShield(ip, gameIds, 'Game Shield');
       console.log(`[MikroTik RouterOS] Syncing game block rules for ${ip}:`, gameIds);
       const failures = await this.applyShield(ip, 'Game Shield', 'HA Game', entries, rules);
       if (failures.length > 0) {
@@ -2645,50 +2697,7 @@ class MikroTikService {
     }
 
     if (this.config.host) {
-      const entries: Array<{ list: string; address: string; comment: string }> = [];
-      const rules: Array<{ body: Record<string, any>; optional?: boolean }> = [];
-      const base = { chain: 'forward', action: 'drop', 'src-address': ip, disabled: false };
-
-      if (websiteIds.length > 0 || customDomains.length > 0) {
-        rules.push({ body: { ...base, protocol: 'udp', 'dst-port': '443', comment: `Web Shield [${ip}]: Block QUIC Bypass` } });
-      }
-
-      for (const wId of websiteIds) {
-        const site = POPULAR_WEBSITES.find((s) => s.id === wId);
-        if (!site) continue;
-        const listName = `ha_web_${site.id}`;
-        for (const domain of (site.domains || []).slice(0, 3)) {
-          entries.push({ list: listName, address: domain, comment: `Web Shield: ${site.name} (${domain})` });
-        }
-        rules.push({ body: { ...base, 'dst-address-list': listName, comment: `Web Shield [${ip}]: Block ${site.name} IP List` } });
-        for (const domain of (site.domains || []).slice(0, 2)) {
-          rules.push({
-            optional: true,
-            body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': `*.${domain}`, comment: `Web Shield [${ip}]: Block ${site.name} (*.${domain})` },
-          });
-          rules.push({
-            optional: true,
-            body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': domain, comment: `Web Shield [${ip}]: Block ${site.name} (${domain})` },
-          });
-        }
-      }
-
-      const customListName = `ha_web_custom_${ip.replace(/\./g, '_')}`;
-      for (const clean of customDomains) {
-        entries.push({ list: customListName, address: clean, comment: `Web Shield: Custom (${clean})` });
-        rules.push({
-          optional: true,
-          body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': `*.${clean}`, comment: `Web Shield [${ip}]: Custom (*.${clean})` },
-        });
-        rules.push({
-          optional: true,
-          body: { ...base, protocol: 'tcp', 'dst-port': '443', 'tls-host': clean, comment: `Web Shield [${ip}]: Custom (${clean})` },
-        });
-      }
-      if (customDomains.length > 0) {
-        rules.push({ body: { ...base, 'dst-address-list': customListName, comment: `Web Shield [${ip}]: Custom Domains List` } });
-      }
-
+      const { entries, rules } = this.buildWebShield(ip, websiteIds, customDomains, 'Web Shield');
       console.log(`[MikroTik RouterOS] Syncing website filters for ${ip}:`, websiteIds, customDomains);
       const failures = await this.applyShield(ip, 'Web Shield', 'HA Web', entries, rules);
       if (failures.length > 0) {
@@ -2706,6 +2715,56 @@ class MikroTikService {
 
     await this.refreshNow();
     return this.clients.find((c) => c.ip_address === ip) || client;
+  }
+
+  /** Signature of the schedule-driven shield last applied per IP (avoids re-pushing rules every 15 s). */
+  private scheduledShieldSig = new Map<string, string>();
+
+  /**
+   * Enforce `block_games` / `block_websites` time windows on the router. While a window is open a
+   * temporary "Sched Shield [ip]" rule set is installed (the device's saved selection, or every
+   * catalog game / social+messaging site when nothing is selected); when it closes the set is removed.
+   */
+  private async enforceScheduledShield(ip: string, st: any, active: RestrictionTimeSlot | undefined, fw: any[]) {
+    const wantGames = active?.action === 'block_games';
+    const wantWebs = active?.action === 'block_websites';
+    const gameIds: string[] = wantGames
+      ? (st.blocked_games?.length ? st.blocked_games : POPULAR_GAMES.map((g) => g.id))
+      : [];
+    const webIds: string[] = wantWebs
+      ? (st.blocked_websites?.length
+          ? st.blocked_websites
+          : POPULAR_WEBSITES.filter((w) => w.category === 'social_media' || w.category === 'messaging').map((w) => w.id))
+      : [];
+    const custom: string[] = wantWebs ? st.custom_blocked_domains || [] : [];
+
+    const existing = fw.filter((r: any) => String(r.comment || '').includes(`Sched Shield [${ip}]`));
+    const sig = JSON.stringify([gameIds, webIds, custom]);
+    const desired = gameIds.length + webIds.length + custom.length > 0;
+
+    if (!desired) {
+      if (existing.length > 0) {
+        console.log(`[MikroTik Schedule] Window closed, removing schedule shield for ${ip}`);
+        await this.applyShield(ip, 'Sched Shield', null, [], []);
+      }
+      this.scheduledShieldSig.delete(ip);
+      return;
+    }
+    if (existing.length > 0 && this.scheduledShieldSig.get(ip) === sig) return;
+
+    console.log(`[MikroTik Schedule] Applying "${active!.name}" shield for ${ip}: games=${gameIds.length} sites=${webIds.length}`);
+    const g = this.buildGameShield(ip, gameIds, 'Sched Shield');
+    const w = this.buildWebShield(ip, webIds, custom, 'Sched Shield');
+    const seen = new Set<string>();
+    const rules = [...g.rules, ...w.rules].filter((r) => {
+      const c = String(r.body.comment);
+      if (seen.has(c)) return false;
+      seen.add(c);
+      return true;
+    });
+    const failures = await this.applyShield(ip, 'Sched Shield', null, [...g.entries, ...w.entries], rules);
+    if (failures.length > 0) console.warn(`[MikroTik Schedule] ${failures.length} shield rule(s) rejected for ${ip}:`, failures.slice(0, 3));
+    else this.scheduledShieldSig.set(ip, sig);
   }
 
   // --- Combined Content Filter Sync (Games + Websites + Custom) ---

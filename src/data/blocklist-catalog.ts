@@ -6,7 +6,7 @@ export const POPULAR_GAMES: PopularGameItem[] = [
     name: 'Roblox',
     category: 'sandbox',
     ports: 'UDP 49152-65535',
-    domains: ['roblox.com', 'rbxcdn.com', 'roblox.cn', 'setup.roblox.com'],
+    domains: ['roblox.com', 'rbxcdn.com', 'robloxlabs.com', 'roblox.cn'],
     description: 'Roblox client multiplayer servers, asset delivery, and web portal',
     icon_name: 'Gamepad2',
   },
@@ -107,7 +107,7 @@ export const POPULAR_WEBSITES: PopularWebsiteItem[] = [
     id: 'tiktok',
     name: 'TikTok',
     category: 'social_media',
-    domains: ['tiktok.com', 'musical.ly', 'byteoversea.com', 'ibytedtos.com', 'tiktokv.com'],
+    domains: ['tiktok.com', 'tiktokv.com', 'tiktokcdn.com', 'tiktokcdn-us.com', 'byteoversea.com', 'ibytedtos.com', 'ibyteimg.com', 'muscdn.com', 'musical.ly'],
     description: 'Short video feed, livestreams, and tracking API endpoints',
   },
   {
